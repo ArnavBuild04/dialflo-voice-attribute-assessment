@@ -21,3 +21,7 @@ class AnalyzeResponse(BaseModel):
     language: Attribute = Field(default_factory=Attribute)
     processing_ms: int = 0
     audio_quality: str = "insufficient"  # good | degraded | insufficient
+
+
+class WsAnalyzeResponse(AnalyzeResponse):
+    final: bool = False

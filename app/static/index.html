@@ -1,0 +1,255 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Caller Attribute Inference</title>
+  <style>
+    :root { font-family: system-ui, -apple-system, sans-serif; color: #111827; background: #f9fafb; }
+    body { max-width: 680px; margin: 2rem auto; padding: 0 1rem; }
+    h1 { font-size: 1.4rem; margin-bottom: 0.25rem; }
+    p.sub { color: #4b5563; margin-top: 0; font-size: 0.92rem; }
+    .card { background: #fff; border: 1px solid #e5e7eb; border-radius: 8px; padding: 1rem 1.25rem; margin-bottom: 1rem; }
+    .row { display: flex; flex-wrap: wrap; gap: 0.75rem; align-items: center; }
+    button { padding: 0.5rem 0.9rem; border-radius: 6px; border: 1px solid #d1d5db; background: #111827; color: #fff; cursor: pointer; font-size: 0.9rem; }
+    button.secondary { background: #fff; color: #111827; }
+    button:disabled { opacity: 0.45; cursor: not-allowed; }
+    label.toggle { display: inline-flex; align-items: center; gap: 0.4rem; font-size: 0.9rem; cursor: pointer; }
+    .error { background: #fef2f2; color: #991b1b; border: 1px solid #fecaca; padding: 0.75rem; border-radius: 6px; margin-bottom: 1rem; display: none; }
+    .grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 0.75rem; }
+    .metric { background: #f3f4f6; padding: 0.65rem 0.8rem; border-radius: 6px; }
+    .metric .label { font-size: 0.75rem; color: #6b7280; text-transform: uppercase; }
+    .metric .val { font-size: 1.1rem; font-weight: 600; margin-top: 0.15rem; }
+    .status { font-size: 0.85rem; color: #4b5563; margin-top: 0.5rem; }
+  </style>
+</head>
+<body>
+  <h1>Caller Language Inference</h1>
+  <p class="sub">Record microphone audio or upload a clip. Audio is processed in memory only.</p>
+
+  <div id="errorBox" class="error" role="alert"></div>
+
+  <div class="card">
+    <div class="row">
+      <button id="recordBtn" type="button">Record Mic</button>
+      <button id="stopBtn" type="button" class="secondary" disabled>Stop</button>
+      <label class="toggle">
+        <input id="liveToggle" type="checkbox" />
+        Live mode (WebSocket)
+      </label>
+    </div>
+    <div id="micStatus" class="status">Idle</div>
+  </div>
+
+  <div class="card">
+    <div class="row">
+      <input id="fileInput" type="file" accept="audio/*" />
+      <button id="uploadBtn" type="button">Analyze File</button>
+    </div>
+  </div>
+
+  <div class="card">
+    <div class="grid">
+      <div class="metric"><div class="label">Language</div><div id="resLang" class="val">-</div></div>
+      <div class="metric"><div class="label">Confidence</div><div id="resConf" class="val">-</div></div>
+      <div class="metric"><div class="label">Audio Quality</div><div id="resQuality" class="val">-</div></div>
+      <div class="metric"><div class="label">Processing (ms)</div><div id="resMs" class="val">-</div></div>
+    </div>
+    <div id="resMeta" class="status"></div>
+  </div>
+
+  <script>
+    const recordBtn = document.getElementById("recordBtn");
+    const stopBtn = document.getElementById("stopBtn");
+    const liveToggle = document.getElementById("liveToggle");
+    const micStatus = document.getElementById("micStatus");
+    const fileInput = document.getElementById("fileInput");
+    const uploadBtn = document.getElementById("uploadBtn");
+    const errorBox = document.getElementById("errorBox");
+
+    let mediaRecorder = null;
+    let mediaStream = null;
+    let recordedChunks = [];
+    let ws = null;
+    let pendingWsEnd = false;
+    let wsSendChain = Promise.resolve();
+
+    function showError(msg) {
+      errorBox.textContent = msg;
+      errorBox.style.display = "block";
+    }
+
+    function clearError() {
+      errorBox.textContent = "";
+      errorBox.style.display = "none";
+    }
+
+    function renderResult(data, isStream) {
+      const lang = data.language || { prediction: "unknown", confidence: 0 };
+      document.getElementById("resLang").textContent = lang.prediction;
+      document.getElementById("resConf").textContent = (Number(lang.confidence || 0) * 100).toFixed(1) + "%";
+      document.getElementById("resQuality").textContent = data.audio_quality || "insufficient";
+      document.getElementById("resMs").textContent = data.processing_ms ?? "-";
+      const suffix = isStream ? (data.final ? " · final" : " · streaming") : "";
+      document.getElementById("resMeta").textContent = "contact_id: " + (data.contact_id || "-") + suffix;
+    }
+
+    function cleanupMedia() {
+      if (mediaStream) {
+        mediaStream.getTracks().forEach((t) => t.stop());
+        mediaStream = null;
+      }
+      mediaRecorder = null;
+      recordBtn.disabled = false;
+      stopBtn.disabled = true;
+    }
+
+    function stopRecording(sendWsEnd) {
+      pendingWsEnd = Boolean(sendWsEnd);
+      if (mediaRecorder && mediaRecorder.state !== "inactive") {
+        if (pendingWsEnd) {
+          micStatus.textContent = "Finalizing live stream...";
+        }
+        mediaRecorder.stop();
+        return;
+      }
+      if (pendingWsEnd && ws && ws.readyState === WebSocket.OPEN) {
+        wsSendChain.then(() => {
+          if (ws && ws.readyState === WebSocket.OPEN) {
+            ws.send("end");
+          }
+        });
+      } else {
+        cleanupMedia();
+      }
+    }
+
+    async function analyzeBlob(blob, safeFilename) {
+      clearError();
+      micStatus.textContent = "Analyzing...";
+      const form = new FormData();
+      form.append("audio", blob, safeFilename);
+      try {
+        const res = await fetch("/analyze", { method: "POST", body: form });
+        if (!res.ok) {
+          throw new Error("Server returned HTTP " + res.status);
+        }
+        const data = await res.json();
+        renderResult(data, false);
+        micStatus.textContent = "Done";
+      } catch (err) {
+        showError("Analysis failed: " + (err.message || "network error"));
+        micStatus.textContent = "Error";
+      }
+    }
+
+    uploadBtn.addEventListener("click", () => {
+      const file = fileInput.files && fileInput.files[0];
+      if (!file) {
+        showError("Please select an audio file first.");
+        return;
+      }
+      analyzeBlob(file, "upload.audio");
+    });
+
+    recordBtn.addEventListener("click", async () => {
+      clearError();
+      if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+        showError("Microphone recording is not supported in this browser or context (HTTPS/localhost required).");
+        return;
+      }
+
+      try {
+        mediaStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      } catch (err) {
+        if (err && (err.name === "NotAllowedError" || err.name === "PermissionDeniedError")) {
+          showError("Microphone permission denied. Please allow mic access or upload an audio file.");
+        } else if (err && err.name === "NotFoundError") {
+          showError("No microphone device found.");
+        } else {
+          showError("Could not access microphone: " + (err && err.message ? err.message : "unknown error"));
+        }
+        return;
+      }
+
+      const mimeType = MediaRecorder.isTypeSupported("audio/webm;codecs=opus")
+        ? "audio/webm;codecs=opus"
+        : (MediaRecorder.isTypeSupported("audio/webm") ? "audio/webm" : "");
+      mediaRecorder = mimeType ? new MediaRecorder(mediaStream, { mimeType }) : new MediaRecorder(mediaStream);
+      recordedChunks = [];
+      pendingWsEnd = false;
+      wsSendChain = Promise.resolve();
+
+      recordBtn.disabled = true;
+      stopBtn.disabled = false;
+
+      if (liveToggle.checked) {
+        const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
+        ws = new WebSocket(proto + "//" + window.location.host + "/ws/analyze");
+        ws.binaryType = "arraybuffer";
+
+        ws.onopen = () => {
+          micStatus.textContent = "Live streaming...";
+          mediaRecorder.start(1000);
+        };
+        ws.onmessage = (evt) => {
+          try {
+            const data = JSON.parse(evt.data);
+            renderResult(data, true);
+            if (data.final) {
+              micStatus.textContent = "Finalized";
+              stopRecording(false);
+              if (ws && ws.readyState === WebSocket.OPEN) ws.close();
+            }
+          } catch (_) {
+            showError("Received invalid response from live stream.");
+          }
+        };
+        ws.onerror = () => {
+          showError("WebSocket connection error.");
+          stopRecording(false);
+          micStatus.textContent = "Error";
+        };
+        ws.onclose = () => {
+          cleanupMedia();
+        };
+
+        mediaRecorder.ondataavailable = (evt) => {
+          if (evt.data && evt.data.size > 0) {
+            const chunkPromise = evt.data.arrayBuffer();
+            wsSendChain = wsSendChain.then(async () => {
+              const buf = await chunkPromise;
+              if (ws && ws.readyState === WebSocket.OPEN) {
+                ws.send(buf);
+              }
+            });
+          }
+        };
+        mediaRecorder.onstop = async () => {
+          await wsSendChain;
+          if (pendingWsEnd && ws && ws.readyState === WebSocket.OPEN) {
+            ws.send("end");
+          }
+          pendingWsEnd = false;
+          cleanupMedia();
+        };
+      } else {
+        micStatus.textContent = "Recording...";
+        mediaRecorder.ondataavailable = (evt) => {
+          if (evt.data && evt.data.size > 0) recordedChunks.push(evt.data);
+        };
+        mediaRecorder.onstop = async () => {
+          const blob = new Blob(recordedChunks, { type: mediaRecorder.mimeType || "audio/webm" });
+          cleanupMedia();
+          await analyzeBlob(blob, "recording.webm");
+        };
+        mediaRecorder.start();
+      }
+    });
+
+    stopBtn.addEventListener("click", () => {
+      stopRecording(liveToggle.checked);
+    });
+  </script>
+</body>
+</html>
