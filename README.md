@@ -91,3 +91,16 @@ uvicorn app.main:app --reload       # on :8000
 **Use the provided key** (see `SETUP.md`) for your AI usage.
 
 Good luck, and have fun with it.
+
+---
+
+## Summary
+
+- **Implemented attribute:** `language` via a two-stage CPU pipeline (`speechbrain/lang-id-voxlingua107-ecapa` primary + `faster-whisper` `base` `int8` fallback when primary confidence `< 0.75`, tuned on FLEURS `validation` split), bounded by `MAX_CONCURRENT_INFERENCES=1`.
+- **Endpoints & UI:** `GET /` (mic recording, file upload, live WebSocket mode toggle), `POST /analyze` (streaming in-memory multipart upload, zero disk writes), `WS /ws/analyze` (chunk buffering, `~1/s` re-decode, early stop / `"end"` / `12s` timeout), and `GET /healthz`.
+- **End-to-end request latency (`processing_ms`, Apple M3 Pro, WAV + WebM/Opus, `N = 24`):**
+  - Overall: **`p50 = 93.5 ms`**, **`p95 = 496.6 ms`**
+  - Primary fast path: **`p50 = 84.0 ms`**, **`p95 = 104.2 ms`** · Fallback path: **`p50 = 486.5 ms`**, **`p95 = 497.0 ms`**
+- **Held-out evaluation (`google/fleurs` `test`, 13 supported languages, `quality_gate=True`):** `5s` clean accuracy **`75.2%`** (`N = 520`, answered `ECE = 0.0686`); `5s` `10 dB` noisy accuracy **`71.5%`** (`N = 130`, `120 degraded` / `10 good` / `0 insufficient`).
+
+See **[SUBMISSION.md](SUBMISSION.md)** for full model rationale, dev/test/noisy evaluation tables, hardware latency breakdown, privacy architecture, limitations, and next steps.
